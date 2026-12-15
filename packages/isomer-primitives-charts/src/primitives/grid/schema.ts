@@ -71,7 +71,7 @@ interface GridInput {
     { id?: string | undefined; panels: GridPanelInput[] }[] | undefined;
 }
 
-const gridCheck = crossSuperRefine<GridInput>(
+export const gridCheck = crossSuperRefine<GridInput>(
   ({ panels, sections }, context) => {
     const ids = new Set<string>();
     const claim = (id: string | undefined, path: (string | number)[]) => {
@@ -111,37 +111,61 @@ const gridCheck = crossSuperRefine<GridInput>(
   [GRID_RULES.width, GRID_RULES.ids]
 );
 
-const gridObject = <TNode extends ZodType>(node: TNode) => {
-  const panel = z.strictObject(panelShape(node));
-  return z
+/** A panel holding a `node`, positioned in grid units. */
+export const gridPanelSchema = <TNode extends ZodType>(node: TNode) =>
+  z.strictObject(panelShape(node));
+
+export const GRID_PANELS_DESCRIPTION = 'Panels outside any section.';
+export const GRID_SECTION_PANELS_DESCRIPTION =
+  "Panels with `y` relative to the section's top.";
+
+/** A titled section holding `panels`. */
+export const gridSectionSchema = <TPanels extends ZodType>(panels: TPanels) =>
+  z.strictObject({
+    id: z.string().min(1).optional(),
+    title: requiredString(),
+    collapsed: z
+      .boolean()
+      .optional()
+      .describe('A collapsed section shows its title alone.'),
+    y: z.int().min(0),
+    panels,
+  });
+
+/** The `grid` object around its panel and section lists, so the primitive can brand them for JSX children. Apply {@link gridCheck} to the result. */
+export const gridObjectWith = <
+  TPanels extends ZodType<GridInput['panels']>,
+  TSections extends ZodType<NonNullable<GridInput['sections']>>,
+>(
+  panels: TPanels,
+  sections: TSections
+) =>
+  z
     .object({
       type: z.literal('grid'),
       title: z.string().optional(),
       description: z.string().optional(),
-      panels: z.array(panel).describe('Panels outside any section.'),
-      sections: z
-        .array(
-          z.strictObject({
-            id: z.string().min(1).optional(),
-            title: requiredString(),
-            collapsed: z
-              .boolean()
-              .optional()
-              .describe('A collapsed section shows its title alone.'),
-            y: z.int().min(0),
-            panels: z
-              .array(panel)
-              .describe("Panels with `y` relative to the section's top."),
-          })
-        )
-        .optional(),
+      panels,
+      sections: sections.optional(),
     })
-    .describe(GRID_DESCRIPTION)
-    .check(gridCheck);
+    .describe(GRID_DESCRIPTION);
+
+const gridObject = <TNode extends ZodType>(node: TNode) => {
+  const panel = gridPanelSchema(node);
+  return gridObjectWith(
+    z.array(panel).describe(GRID_PANELS_DESCRIPTION),
+    z.array(
+      gridSectionSchema(
+        z.array(panel).describe(GRID_SECTION_PANELS_DESCRIPTION)
+      )
+    )
+  ).check(gridCheck);
 };
 
 /** The `grid` schema with its panel nodes unresolved, for standalone validation. */
-export const schema = gridObject(unresolvedBodyNodeSchema);
+export const schema = gridObject<ZodType<PrimitiveNode>>(
+  unresolvedBodyNodeSchema
+);
 
 /** The `grid` schema bound to a composition's body-node union. */
 export const gridSchemaFor = (bodyNode: ZodType<unknown>) =>
