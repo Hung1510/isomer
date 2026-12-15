@@ -54,18 +54,31 @@ export const EmptyChart = ({
 }) => {
   const id = useId();
   const { size, chrome } = scene;
+  const { dark } = env;
+  // An open scheme on Node: the vars hold the light literals; real properties override them with
+  // `light-dark(…)`, which a consumer without it drops, leaving the literals.
+  const adaptive = (light: string, other: string | undefined) =>
+    other === undefined || other === light
+      ? undefined
+      : `light-dark(${light}, ${other})`;
+  const color = adaptive(chrome.textSubdued, dark?.chrome.textSubdued);
+  const backgroundColor = adaptive(chrome.background, dark?.chrome.background);
   return (
     <div
       role="img"
       aria-label={scene.title ?? text}
       {...(scene.title === undefined ? {} : { 'aria-describedby': id })}
       className={cls(env, elasticModule.handles.empty)}
-      style={varStyle(elasticModule.vars.empty, {
-        width: size && px(size.width),
-        height: size && px(size.height),
-        ink: chrome.textSubdued,
-        fill: chrome.background,
-      })}>
+      style={{
+        ...varStyle(elasticModule.vars.empty, {
+          width: size && px(size.width),
+          height: size && px(size.height),
+          ink: chrome.textSubdued,
+          fill: chrome.background,
+        }),
+        ...(color && { color }),
+        ...(backgroundColor && { backgroundColor }),
+      }}>
       <span id={id}>{text}</span>
     </div>
   );
