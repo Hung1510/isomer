@@ -7,11 +7,16 @@
 
 import type { ZodType } from 'zod';
 
-import type { AnyPrimitiveDefinition } from '../define/primitive_module';
+import { SURFACE_NAMES } from '../composition/body_node_base';
+import {
+  type AnyPrimitiveDefinition,
+  SURFACE_NAME_SCHEMA_KEY,
+} from '../define/primitive_module';
 
 import { DEF_PREFIX, isJsonObject, ownDef, parseDefRef } from './json_helpers';
 import {
   type CompositionJsonSchemaOptions,
+  isSurfaceNameMarked,
   projectCompositionJsonSchema,
 } from './json_schema';
 import {
@@ -38,6 +43,13 @@ const DEFAULT_EXTRA_DEFS: readonly { schema: ZodType; id: string }[] = [
 export interface AuthoringJsonSchemaOptions extends CompositionJsonSchemaOptions {
   /** `$def` id to `description`. Survives `z.toJSONSchema` dropping `.refine` text. */
   describe?: Readonly<Record<string, string>>;
+  /**
+   * The surface names a nested node's `surfaces` lists as its `enum`, so an
+   * agent is steered to names the runtime renders; the validator still accepts
+   * any. Defaults to {@link SURFACE_NAMES}; a runtime adds the surfaces it
+   * registers.
+   */
+  surfaceNames?: readonly string[];
 }
 
 const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
@@ -272,11 +284,27 @@ const mergeExtraDefs = (
   return [...byId.values()];
 };
 
+// Where an allowlist reaches the projection, as `bodyNodeSurfacesSchema`'s item.
+const listSurfaceNames = (
+  schema: JsonSchema,
+  names: readonly string[]
+): void => {
+  walkJson(schema, (node) => {
+    if (isSurfaceNameMarked(node)) {
+      delete node[SURFACE_NAME_SCHEMA_KEY];
+      delete node.pattern;
+      node.enum = [...names];
+    }
+  });
+};
+
 const slimAuthoringSchema = (
   schema: JsonSchema,
-  describe: Readonly<Record<string, string>>
+  describe: Readonly<Record<string, string>>,
+  surfaceNames: readonly string[]
 ): JsonSchema => {
   const next = cloneJson(schema);
+  listSurfaceNames(next, surfaceNames);
   dropSafeIntegerMaxima(next);
   dropNodeIdAndSurfaces(next);
   if (isJsonObject(next.properties)) {
@@ -300,13 +328,18 @@ export const buildAuthoringJsonSchema = (
   definitions: readonly AnyPrimitiveDefinition[],
   options: AuthoringJsonSchemaOptions = {}
 ): JsonSchema => {
-  const { describe, extraDefs, ...rest } = options;
+  const {
+    describe,
+    extraDefs,
+    surfaceNames = SURFACE_NAMES,
+    ...rest
+  } = options;
   const projected = projectCompositionJsonSchema(
     definitions,
     { ...rest, extraDefs: mergeExtraDefs(extraDefs) },
     'output'
   );
-  return slimAuthoringSchema(projected, describe ?? {});
+  return slimAuthoringSchema(projected, describe ?? {}, surfaceNames);
 };
 
 const BODY_NODE_STUB = {

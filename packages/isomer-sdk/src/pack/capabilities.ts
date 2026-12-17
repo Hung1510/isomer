@@ -11,6 +11,10 @@
 // same place; a pack must not have to depend on the assembly layer for it.
 
 import type { AnyPrimitiveDefinition } from '../define/primitive_module';
+import {
+  type AnySurfaceDefinition,
+  surfaceSupportOf,
+} from '../define/surface_definition';
 
 import type { AnyPrimitivePack } from './primitive_pack';
 
@@ -32,7 +36,10 @@ export interface HostCapabilities<TEnhancement extends string = string> {
   /**
    * How each of `surfaces` renders each primitive, keyed by `type` then surface.
    * `slack` is `fallback` for a primitive with no `slack` renderer; every other
-   * surface renders from `react`, `text`, or `markdown`, which are required.
+   * built-in surface renders from `react`, `text`, or `markdown`, which are
+   * required. A registered surface is `native` when a renderer draws the
+   * primitive, `fallback` when only its `fallback` does, and absent when
+   * neither does.
    */
   support: Record<string, Record<string, SurfaceSupport>>;
   /** Progressive enhancements the packs declare, by id, which an HTML or React render may request. */
@@ -45,6 +52,8 @@ export interface CapabilitySources {
   surfaces: readonly string[];
   /** Formats produced outside the surfaces, such as a rasterizer's `png`. */
   formats?: readonly string[];
+  /** How nodes render on each of `surfaces` that is registered rather than built in. */
+  registered?: readonly AnySurfaceDefinition[];
 }
 
 /** The one surface whose output is not itself a shippable format. */
@@ -60,8 +69,11 @@ const SNAPSHOT = 'snapshot';
  */
 export const describeCapabilities = (
   packs: readonly AnyPrimitivePack[],
-  { surfaces, formats = [] }: CapabilitySources
+  { surfaces, formats = [], registered = [] }: CapabilitySources
 ): HostCapabilities => {
+  const registeredByName = new Map(
+    registered.map((surface) => [surface.name, surface])
+  );
   const enhancementIds = packs.flatMap((pack) =>
     pack.enhancements.map((definition) => definition.id)
   );
@@ -76,7 +88,14 @@ export const describeCapabilities = (
       definitions.map((definition) => [
         definition.type,
         Object.fromEntries(
-          surfaces.map((surface) => [surface, supportOn(definition, surface)])
+          surfaces.flatMap((surface) => {
+            const support = supportOn(
+              definition,
+              surface,
+              registeredByName.get(surface)
+            );
+            return support === undefined ? [] : [[surface, support]];
+          })
         ),
       ])
     ),
@@ -91,7 +110,14 @@ export const describeCapabilities = (
 };
 
 const supportOn = (
-  { renderers }: AnyPrimitiveDefinition,
-  surface: string
-): SurfaceSupport =>
-  surface === 'slack' && renderers.slack === undefined ? 'fallback' : 'native';
+  definition: AnyPrimitiveDefinition,
+  surface: string,
+  registered: AnySurfaceDefinition | undefined
+): SurfaceSupport | undefined => {
+  if (registered !== undefined) {
+    return surfaceSupportOf(definition, registered);
+  }
+  return surface === 'slack' && definition.renderers.slack === undefined
+    ? 'fallback'
+    : 'native';
+};

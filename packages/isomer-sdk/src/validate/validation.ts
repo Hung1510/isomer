@@ -8,9 +8,11 @@
 import {
   childNodePath,
   createChildNodeWalker,
+  isVisibleOnSurface,
+  type RegisteredSurfaceName,
   rendersOnSurface,
   SURFACE_NAMES,
-  type SurfaceName,
+  type SurfaceVisibility,
 } from '../composition/body_node_base';
 import type { Composition } from '../composition/composition';
 import type { PrimitiveNode } from '../composition/node';
@@ -20,6 +22,10 @@ import {
   type ValidationError,
 } from '../composition/validation_error';
 import type { AnyPrimitiveDefinition } from '../define/primitive_module';
+import {
+  type AnySurfaceDefinition,
+  surfaceSupportOf,
+} from '../define/surface_definition';
 
 import {
   getCompositionSchemaForDefinitions,
@@ -43,7 +49,7 @@ import { createNodeIssueFormatter, type IssueRoot } from './node_issues';
  */
 export interface ValidationWarning {
   /** The render target this finding concerns, never the composition as a whole. */
-  surface: SurfaceName;
+  surface: RegisteredSurfaceName;
   /**
    * Path of the offending node within the composition, absent for
    * whole-composition findings.
@@ -85,7 +91,7 @@ export interface CheckedValidationResult<
 /** Narrows a result's warnings to the surface a caller is about to render. */
 export const warningsForSurface = (
   result: ValidationResult,
-  surface: SurfaceName
+  surface: RegisteredSurfaceName
 ): ValidationWarning[] =>
   result.warnings.filter((warning) => warning.surface === surface);
 
@@ -129,6 +135,13 @@ export interface CompositionValidatorOptions {
    * records a higher one for a pack named here is invalid.
    */
   packVersions?: Readonly<Record<string, number>>;
+  /**
+   * Surfaces the runtime registers beyond the built-in {@link SURFACE_NAMES}.
+   * Each is checked for a body that renders nothing on it, counting only the
+   * nodes it shows, by name or `visibleAs`, and draws, by a renderer or its
+   * `fallback`; a node's `surfaces` naming one is not unknown.
+   */
+  surfaces?: readonly AnySurfaceDefinition[];
 }
 
 /** The body's nodes, as {@link IssueRoot}s for a node issue formatter. */
@@ -156,6 +169,15 @@ export const createCompositionValidator = <
   const schema = getCompositionSchemaForDefinitions(definitions);
   const walk = createChildNodeWalker(definitions);
   const formatIssues = createNodeIssueFormatter(definitions);
+  const surfaces: readonly SurfaceVisibility[] = [
+    ...SURFACE_NAMES.map((name) => ({ name })),
+    ...(options.surfaces ?? []),
+  ];
+  const rendersOn = createSurfaceRenderCheck(
+    definitions,
+    options.surfaces ?? [],
+    walk
+  );
   return (composition) => {
     const checked = checkInputBudget(composition, options.inputBudget);
     if (!checked.valid) {
@@ -174,7 +196,10 @@ export const createCompositionValidator = <
         ...collectPackVersionErrors(plain.packVersions, options.packVersions),
         ...collectDuplicateNodeIdErrors(body, walk),
       ];
-      const warnings = collectEmptySurfaceWarnings(body, walk);
+      const warnings = [
+        ...collectEmptySurfaceWarnings(body, surfaces, rendersOn),
+        ...collectUnknownSurfaceWarnings(body, walk, surfaces),
+      ];
       return {
         valid: errors.length === 0,
         errors,
@@ -238,17 +263,104 @@ export const createCompositionParser = (
   };
 };
 
+/**
+ * Whether a node puts anything on a surface. A built-in surface draws every
+ * primitive; a registered one only those its renderers or `fallback` draw, so
+ * a node it cannot draw renders nothing there, children included. Below a node
+ * it draws, visibility alone decides, since its renderer may draw children
+ * through another surface.
+ */
+const createSurfaceRenderCheck = (
+  definitions: readonly AnyPrimitiveDefinition[],
+  registered: readonly AnySurfaceDefinition[],
+  walk: ReturnType<typeof createChildNodeWalker>
+): ((node: unknown, surface: SurfaceVisibility) => boolean) => {
+  const byType = new Map(
+    definitions.map((definition) => [definition.type, definition])
+  );
+  const byName = new Map(registered.map((surface) => [surface.name, surface]));
+  const drawn = (node: unknown, surface: AnySurfaceDefinition): boolean => {
+    const { type } = node as { type?: unknown };
+    const definition = typeof type === 'string' ? byType.get(type) : undefined;
+    return (
+      definition !== undefined &&
+      surfaceSupportOf(definition, surface) !== undefined
+    );
+  };
+  const rendersOnRegistered = (
+    node: unknown,
+    surface: AnySurfaceDefinition
+  ): boolean => {
+    if (!isVisibleOnSurface(node, surface) || !drawn(node, surface)) {
+      return false;
+    }
+    const children = walk(node);
+    return (
+      children.length === 0 ||
+      walk.hasOwnContent?.(node) === true ||
+      children.some(({ node: child }) => rendersOnSurface(child, surface, walk))
+    );
+  };
+  return (node, surface) => {
+    const definition = byName.get(surface.name);
+    return definition === undefined
+      ? rendersOnSurface(node, surface, walk)
+      : rendersOnRegistered(node, definition);
+  };
+};
+
 /** Warns once per surface that the whole body renders nothing on. */
 const collectEmptySurfaceWarnings = (
   body: readonly unknown[],
-  walk: ReturnType<typeof createChildNodeWalker>
+  surfaces: readonly SurfaceVisibility[],
+  rendersOn: (node: unknown, surface: SurfaceVisibility) => boolean
 ): ValidationWarning[] =>
-  SURFACE_NAMES.filter(
-    (surface) => !body.some((node) => rendersOnSurface(node, surface, walk))
-  ).map((surface) => ({
-    surface,
-    message: `composition renders no nodes on surface "${surface}"`,
-  }));
+  surfaces
+    .filter((surface) => !body.some((node) => rendersOn(node, surface)))
+    .map(({ name }) => ({
+      surface: name,
+      message: `composition renders no nodes on surface "${name}"`,
+    }));
+
+/**
+ * Warns about each name in a node's `surfaces` that `surfaces` does not hold,
+ * once per surface it does: the finding concerns every render, and a warning
+ * scoped to the unknown name would reach no caller of `warningsForSurface`.
+ */
+const collectUnknownSurfaceWarnings = (
+  body: readonly unknown[],
+  walk: ReturnType<typeof createChildNodeWalker>,
+  surfaces: readonly SurfaceVisibility[]
+): ValidationWarning[] => {
+  const known = new Set(surfaces.map(({ name }) => name));
+  const listed = [...known].join(', ');
+  const warnings: ValidationWarning[] = [];
+  const visit = (node: unknown, path: string): void => {
+    if (!node || typeof node !== 'object') {
+      return;
+    }
+    const { surfaces: allowlist } = node as { surfaces?: unknown };
+    if (Array.isArray(allowlist)) {
+      allowlist.forEach((name, index) => {
+        if (typeof name === 'string' && !known.has(name)) {
+          const message = `unknown surface ${quoteText(name)} on ${path}; this runtime renders: ${listed}`;
+          for (const surface of known) {
+            warnings.push({
+              surface,
+              path: `${path}.surfaces[${index}]`,
+              message,
+            });
+          }
+        }
+      });
+    }
+    walk(node).forEach(({ node: child, path: field }) => {
+      visit(child, childNodePath(path, field));
+    });
+  };
+  body.forEach((node, index) => visit(node, `body[${index}]`));
+  return warnings;
+};
 
 /** An error when `recorded` names too many packs, else one per pack it names above the version `available` holds. */
 const collectPackVersionErrors = (

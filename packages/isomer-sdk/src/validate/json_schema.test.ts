@@ -8,6 +8,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { z, type ZodType } from 'zod';
 
+import {
+  SURFACE_NAME_PATTERN,
+  SURFACE_NAMES,
+} from '../composition/body_node_base';
 import type { Composition } from '../composition/composition';
 import { STRUCTURED_VALUE_FORMATS } from '../composition/structured_value';
 import type {
@@ -15,6 +19,7 @@ import type {
   PrimitiveNode,
 } from '../define/primitive_module';
 import {
+  bodyNodeSurfacesSchema,
   definePrimitive,
   unresolvedBodyNodeSchema,
 } from '../define/primitive_module';
@@ -336,6 +341,92 @@ describe('buildAuthoringJsonSchema', () => {
     expect(metric.properties?.id).toBeUndefined();
     expect(metric.properties?.surfaces).toBeUndefined();
     expect(metric.properties?.value).toBeDefined();
+  });
+
+  it('lists the surface names a nested allowlist may use, which validation leaves open', () => {
+    const filter = define({
+      type: 'filter',
+      catalog: {
+        type: 'filter',
+        purpose: '',
+        useWhen: [],
+        avoidWhen: [],
+        example: {},
+      },
+      examples: [],
+      schema: z.object({
+        type: z.literal('filter'),
+        shown: bodyNodeSurfacesSchema,
+        key: z.string().regex(SURFACE_NAME_PATTERN),
+      }),
+      renderers,
+    });
+    const itemsOf = (schema: Record<string, unknown>) => {
+      const defs = collectDefs(schema);
+      const deref = (value: unknown): Record<string, unknown> => {
+        const { $ref } = value as { $ref?: string };
+        return (
+          $ref === undefined ? value : defs[$ref.replace('#/$defs/', '')]
+        ) as Record<string, unknown>;
+      };
+      const filterDef = defs.filter as {
+        properties: Record<string, unknown>;
+      };
+      return {
+        shown: JSON.stringify(deref(deref(filterDef.properties.shown).items)),
+        key: JSON.stringify(deref(filterDef.properties.key)),
+      };
+    };
+    const authoring = itemsOf(buildAuthoringJsonSchema([filter]));
+    const composition = itemsOf(buildCompositionJsonSchema([filter]));
+
+    expect(authoring.shown).toBe(
+      JSON.stringify({ type: 'string', enum: SURFACE_NAMES })
+    );
+    // A field that only shares the pattern is not an allowlist.
+    expect(authoring.key).toBe(composition.key);
+    expect(authoring.key).toContain('"pattern"');
+    expect(
+      JSON.stringify(
+        buildAuthoringJsonSchema([filter], {
+          surfaceNames: [...SURFACE_NAMES, 'terminal'],
+        })
+      )
+    ).toContain(`"enum":${JSON.stringify([...SURFACE_NAMES, 'terminal'])}`);
+    expect(composition.shown).toContain('"pattern"');
+    expect(composition.shown).not.toContain('x-isomer');
+  });
+
+  it('keeps a field named like the surface-name mark in both projections', () => {
+    const marked = define({
+      type: 'marked',
+      catalog: {
+        type: 'marked',
+        purpose: '',
+        useWhen: [],
+        avoidWhen: [],
+        example: {},
+      },
+      examples: [],
+      schema: z.object({
+        type: z.literal('marked'),
+        'x-isomer-surface-name': z.boolean(),
+      }),
+      renderers,
+    });
+    for (const schema of [
+      buildCompositionJsonSchema([marked]),
+      buildAuthoringJsonSchema([marked]),
+    ]) {
+      const def = collectDefs(schema).marked as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      expect(def.properties['x-isomer-surface-name']).toEqual({
+        type: 'boolean',
+      });
+      expect(def.required).toContain('x-isomer-surface-name');
+    }
   });
 
   it('copies a primitive description onto its def, including a schemaFor clone', () => {

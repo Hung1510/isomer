@@ -7,12 +7,16 @@
 
 import { z, type ZodType } from 'zod';
 
-import type { AnyPrimitiveDefinition } from '../define/primitive_module';
+import {
+  type AnyPrimitiveDefinition,
+  SURFACE_NAME_SCHEMA_KEY,
+} from '../define/primitive_module';
 
 import {
   buildCompositionSchema,
   resolveVocabulary,
 } from './composition_schema';
+import { isJsonObject } from './json_helpers';
 
 type JsonSchema = Record<string, unknown>;
 
@@ -48,7 +52,29 @@ export interface CompositionJsonSchemaOptions {
 export const buildCompositionJsonSchema = (
   definitions: readonly AnyPrimitiveDefinition[],
   options: CompositionJsonSchemaOptions = {}
-): JsonSchema => projectCompositionJsonSchema(definitions, options, 'input');
+): JsonSchema =>
+  withoutSurfaceNameMarks(
+    projectCompositionJsonSchema(definitions, options, 'input')
+  );
+
+// Only the annotation on a string schema: a pack field or `$defs` entry may
+// share the name.
+const withoutSurfaceNameMarks = (schema: JsonSchema): JsonSchema =>
+  JSON.parse(JSON.stringify(schema), (_key, value: unknown) => {
+    if (isSurfaceNameMarked(value)) {
+      const { [SURFACE_NAME_SCHEMA_KEY]: _mark, ...rest } = value;
+      return rest;
+    }
+    return value;
+  }) as JsonSchema;
+
+/** Whether `value` is the projection of an allowlist's item schema. */
+export const isSurfaceNameMarked = (
+  value: unknown
+): value is Record<string, unknown> =>
+  isJsonObject(value) &&
+  value.type === 'string' &&
+  value[SURFACE_NAME_SCHEMA_KEY] === true;
 
 /** `output` is the shape a parse returns, which closes stripping objects. */
 export const projectCompositionJsonSchema = (
