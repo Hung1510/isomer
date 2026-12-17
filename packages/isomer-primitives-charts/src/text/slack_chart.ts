@@ -301,19 +301,16 @@ const xyChart = (
   if (!evenlySpaced({ ...scene, categories })) {
     return undefined;
   }
-  const { length } = categories;
-  const step = thinned
-    ? Math.ceil(length / SLACK_LIMITS.dataVisualizationPoints)
-    : 1;
   const fitted = series.map(
     (entry) => slackXyValues(scene, [entry]).values[0]!
   );
-  const phase = extremesPhase(fitted, step);
-  if (phase === undefined) {
+  const thinning = thinned
+    ? thinToExtremes(fitted, categories.length)
+    : { kept: new Set(categories.keys()), ends: [], step: 1 };
+  if (!thinning) {
     return undefined;
   }
-  const kept = (_: unknown, index: number) =>
-    (length - 1 - index) % step === phase;
+  const kept = (_: unknown, index: number) => thinning.kept.has(index);
   const shown = categories.filter(kept);
   const { labels: axisLabels, shared } = categoryLabels({
     ...scene,
@@ -347,7 +344,10 @@ const xyChart = (
       }))
     );
   }
-  const note = filledNote(values.flat());
+  const notes = [filledNote(values.flat()), endsNote(thinning)].filter(
+    (text) => text !== undefined
+  );
+  const note = notes.length > 0 ? notes.join(' ') : undefined;
   const xLabel = withSharedDate(axes.x, shared);
   const yLabel = axes.y && withUnit(axes.y, scene.locale);
   return {
@@ -376,15 +376,34 @@ const percentScale = (
     ? (value) => Number((value * 100).toPrecision(15))
     : (value) => value;
 
+type ThinnedEnd = 'first' | 'last';
+
+interface Thinning {
+  /** The indices of the categories kept. */
+  readonly kept: ReadonlySet<number>;
+  /** The first or last category kept beside an evenly spaced subset, nearer its neighbour than the rest. */
+  readonly ends: readonly ThinnedEnd[];
+  readonly step: number;
+}
+
 /**
- * Of the `step` evenly spaced subsets of the categories, numbered by how many
- * categories before the last each ends, the first that keeps every series'
- * highest and lowest value; none when no subset does.
+ * At most Slack's points of `length` categories that keep every series'
+ * highest and lowest value. Only steps that can keep half what the fewest
+ * `step` past the limit would are tried. Every `step`th, ending as late as it
+ * can, at the fewest `step` that keeps them, unless that keeps under half;
+ * then, from the fewest `step` up, every `step`th with the first, the last or
+ * both categories added, ending as late as it can and within the limit.
+ * Failing that, the evenly spaced subset found; else none.
  */
-const extremesPhase = (
+const thinToExtremes = (
   values: readonly (readonly FittedValue[])[],
-  step: number
-): number | undefined => {
+  length: number
+): Thinning | undefined => {
+  const limit = SLACK_LIMITS.dataVisualizationPoints;
+  const all = Array.from({ length }, (_, index) => index);
+  if (length <= limit) {
+    return { kept: new Set(all), ends: [], step: 1 };
+  }
   const holders = values.flatMap((series) => {
     const ys = series.flatMap(({ y }) =>
       y !== null && Number.isFinite(y) ? [y] : []
@@ -396,18 +415,115 @@ const extremesPhase = (
       ys.reduce((low, y) => Math.min(low, y)),
       ys.reduce((high, y) => Math.max(high, y)),
     ];
-    return ends.map(
-      (end) =>
-        new Set(
-          series.flatMap(({ y }, index) =>
-            y === end ? [(series.length - 1 - index) % step] : []
-          )
-        )
+    return ends.map((end) =>
+      series.flatMap(({ y }, index) => (y === end ? [index] : []))
     );
   });
-  return Array.from({ length: step }, (_, phase) => phase).find((phase) =>
-    holders.every((phases) => phases.has(phase))
-  );
+  // Every `step`th category, `phase` before the last and back: at most Slack's points at any step tried.
+  const subset = (step: number, phase: number) => {
+    const kept = new Set<number>();
+    for (let index = length - 1 - phase; index >= 0; index -= step) {
+      kept.add(index);
+    }
+    return kept;
+  };
+  const sets = holders.map((indices) => new Set(indices));
+  // The phases at `step`, latest first, whose subsets hold every extreme in `required`: only the rarest one's phases can.
+  const phasesAt = (step: number, required: readonly number[]): number[] => {
+    if (required.length === 0) {
+      return Array.from({ length: step }, (_, phase) => phase);
+    }
+    const rarest = required.reduce((fewer, holder) =>
+      holders[holder]!.length < holders[fewer]!.length ? holder : fewer
+    );
+    return [
+      ...new Set(holders[rarest]!.map((index) => (length - 1 - index) % step)),
+    ]
+      .sort((a, b) => a - b)
+      .filter((phase) =>
+        required.every((holder) => {
+          for (let index = length - 1 - phase; index >= 0; index -= step) {
+            if (sets[holder]!.has(index)) {
+              return true;
+            }
+          }
+          return false;
+        })
+      );
+  };
+  const everyHolder = holders.map((_, holder) => holder);
+  const fewest = Math.ceil(length / limit);
+  const most = subset(fewest, 0).size;
+  // Past the step that can keep half of `most`, an evenly spaced subset keeps too few.
+  const steps: number[] = [];
+  for (
+    let step = fewest;
+    step < length && Math.ceil(length / step) * 2 >= most;
+    step++
+  ) {
+    steps.push(step);
+  }
+
+  let even: Thinning | undefined;
+  for (const step of steps) {
+    const [phase] = phasesAt(step, everyHolder);
+    if (phase !== undefined) {
+      even = { kept: subset(step, phase), ends: [], step };
+      break;
+    }
+  }
+  if (even && even.kept.size * 2 >= most) {
+    return even;
+  }
+
+  for (const step of steps) {
+    for (const added of ENDS_TRIED) {
+      const indices = added.map((end) => (end === 'first' ? 0 : length - 1));
+      const required = everyHolder.filter(
+        (holder) => !indices.some((index) => sets[holder]!.has(index))
+      );
+      for (const phase of phasesAt(step, required)) {
+        const kept = subset(step, phase);
+        if (indices.some((index) => kept.has(index))) {
+          continue;
+        }
+        if (kept.size + indices.length <= limit) {
+          indices.forEach((index) => kept.add(index));
+          return { kept, ends: added, step };
+        }
+      }
+    }
+  }
+  return even;
+};
+
+const ENDS_TRIED: readonly (readonly ThinnedEnd[])[] = [
+  ['first'],
+  ['last'],
+  ['first', 'last'],
+];
+
+const ORDINAL_SUFFIX: Record<string, string> = {
+  one: 'st',
+  two: 'nd',
+  few: 'rd',
+  other: 'th',
+};
+const ordinals = new Intl.PluralRules('en', { type: 'ordinal' });
+
+/** Which end a thinned chart adds beside its every nth point, as one sentence; none when it adds neither. */
+const endsNote = ({ ends, step }: Thinning): string | undefined => {
+  if (ends.length === 0) {
+    return undefined;
+  }
+  const nth = `${step}${ORDINAL_SUFFIX[ordinals.select(step)]}`;
+  const which = ends.length === 2 ? 'the first and the last' : `the ${ends[0]}`;
+  const close =
+    ends.length === 2
+      ? 'its first two and last two points are'
+      : `its ${ends[0]} two points are`;
+  // Holds beside the chart's table too, where the envelope puts it in the chart's place.
+  return `Where Slack draws this chart, it shows every ${nth} point and ${which}, so ${close} closer together than drawn.`;
 };
 
 const SPACING_TOLERANCE = 1e-9;

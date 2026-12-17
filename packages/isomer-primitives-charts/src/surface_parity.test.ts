@@ -552,8 +552,69 @@ const asDrawn = (axis: SceneAxis | undefined, y: number) =>
     : y;
 
 /**
+ * The categories a `slack.thin` chart keeps: every nth, n from the fewest past
+ * Slack's points up while every nth can keep half of every nth at the fewest
+ * n, ending as late as it can, the first such that keeps each
+ * series' lowest and highest value, unless it keeps under half of every nth at
+ * the fewest n ending on the last; then, n from the fewest up, every nth with
+ * the first, the last or both added, ending as late as it can, the first of
+ * those that holds them within Slack's points. Failing both, that wider step;
+ * failing all, none.
+ */
+const thinnedIndices = (
+  values: readonly (readonly { y: number | null }[])[],
+  length: number,
+  thin: boolean
+): number[] | undefined => {
+  const limit = SLACK_LIMITS.dataVisualizationPoints;
+  const all = Array.from({ length }, (_, index) => index);
+  if (!thin || length <= limit) {
+    return all;
+  }
+  const holds = (kept: readonly number[]) =>
+    values.every((series) => {
+      const ys = series.flatMap(({ y }) =>
+        typeof y === 'number' && Number.isFinite(y) ? [y] : []
+      );
+      const shownYs = kept.map((index) => series[index]!.y);
+      return (
+        ys.length === 0 ||
+        (shownYs.includes(Math.min(...ys)) && shownYs.includes(Math.max(...ys)))
+      );
+    });
+  const everyNth = (step: number, offset: number) =>
+    all.filter((index) => (length - 1 - index) % step === offset);
+  const range = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, index) => from + index);
+  const fewest = Math.ceil(length / limit);
+  const most = everyNth(fewest, 0).length;
+  const steps = range(fewest, length).filter(
+    (step) => Math.ceil(length / step) * 2 >= most
+  );
+  const even = steps
+    .flatMap((step) => range(0, step).map((offset) => everyNth(step, offset)))
+    .find(holds);
+  if (even && even.length * 2 >= most) {
+    return even;
+  }
+  const withEnds = steps
+    .flatMap((step) =>
+      [[0], [length - 1], [0, length - 1]].flatMap((ends) =>
+        range(0, step).flatMap((offset) => {
+          const base = everyNth(step, offset);
+          return ends.some((index) => base.includes(index))
+            ? []
+            : [[...base, ...ends]];
+        })
+      )
+    )
+    .find((kept) => kept.length <= limit && holds(kept));
+  return withEnds ?? even;
+};
+
+/**
  * What a Scene shows, read as {@link chartReading} reads a chart: an xy Scene's series its legend shows, each missing value filled as Kibana draws it.
- * With `slack.thin`, a continuous axis past Slack's points keeps every nth category, from the latest of the n evenly spaced subsets that keeps each series' lowest and highest value, and shows none when no subset does; a time axis's labels are shortened as `slack_chart.test.ts` checks.
+ * With `slack.thin`, a continuous axis past Slack's points keeps the categories {@link thinnedIndices} names, and shows none when it names none; a time axis's labels are shortened as `slack_chart.test.ts` checks.
  */
 const sceneReading = (scene: Scene, slack: SlackChartOptions = {}) => {
   if (scene.kind === 'partition') {
@@ -571,31 +632,15 @@ const sceneReading = (scene: Scene, slack: SlackChartOptions = {}) => {
     layer.kind === 'series' && shown.has(layer.series.key) ? [layer.series] : []
   );
   const { categories, values } = slackXyValues(scene, series);
-  const { length } = categories;
-  const step =
-    slack.thin && scene.axes.x.scale !== 'ordinal'
-      ? Math.ceil(length / SLACK_LIMITS.dataVisualizationPoints)
-      : 1;
-  const inSubset = (offset: number) => (_: unknown, index: number) =>
-    (length - 1 - index) % step === offset;
-  const offset = Array.from({ length: step }, (_, index) => index).find(
-    (candidate) =>
-      values.every((series) => {
-        const ys = series.flatMap(({ y }) =>
-          typeof y === 'number' && Number.isFinite(y) ? [y] : []
-        );
-        const shownYs = series.filter(inSubset(candidate)).map(({ y }) => y);
-        return (
-          ys.length === 0 ||
-          (shownYs.includes(Math.min(...ys)) &&
-            shownYs.includes(Math.max(...ys)))
-        );
-      })
+  const indices = thinnedIndices(
+    values,
+    categories.length,
+    slack.thin === true && scene.axes.x.scale !== 'ordinal'
   );
-  if (offset === undefined) {
+  if (indices === undefined) {
     return undefined;
   }
-  const kept = inSubset(offset);
+  const kept = (_: unknown, index: number) => indices.includes(index);
   return {
     categories: categoryLabels({
       ...scene,
@@ -778,8 +823,8 @@ describe('the Slack chart oracle', () => {
     expect(read.charts).toEqual([]);
   });
 
-  it('reads no chart where no subset keeps every peak', () => {
-    const { read, recorded } = renderedSlack(thinned(2, 5));
+  it('reads no chart where no thinning keeps every peak', () => {
+    const { read, recorded } = renderedSlack(thinned(2, 3));
     expect(sceneReading(recorded.scene, { thin: true })).toBeUndefined();
     expect(read.charts).toEqual([]);
   });
