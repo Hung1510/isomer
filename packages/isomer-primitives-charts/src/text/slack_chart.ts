@@ -5,6 +5,7 @@
  * 2.0.
  */
 
+import { type MarkdownBlock, md } from '@elastic/isomer-sdk/markdown';
 import {
   markdownContentToEnvelopeBlocks,
   SLACK_LIMITS,
@@ -25,7 +26,12 @@ import type {
 import type { XyChartNode } from '../primitives/xy_chart/schema';
 import type { Scene } from '../scene';
 
-import { sceneEvents, sceneMarkdownParts, sceneToMarkdown } from './scene_text';
+import {
+  sceneEventTexts,
+  sceneMarkdownParts,
+  sceneReferenceLines,
+  sceneToMarkdown,
+} from './scene_text';
 import { categoryLabels, withSharedDate, withUnit } from './slack_axis_labels';
 import { shortenedNote, shortLabels } from './slack_short_labels';
 
@@ -617,12 +623,31 @@ const sceneToSlackChart = (
   );
 };
 
+/** A bulleted item per annotation name, in bold, then its times; an unlabelled one is named as Kibana names it. */
+const eventList = (scene: Scene): MarkdownBlock[] => {
+  const whensByName = new Map<string, string[]>();
+  for (const { name, span, when } of sceneEventTexts(scene)) {
+    const shown = name ?? (span ? 'Event range' : 'Event');
+    whensByName.set(shown, [...(whensByName.get(shown) ?? []), when]);
+  }
+  return whensByName.size === 0
+    ? []
+    : [
+        md.list(
+          [...whensByName].map(([name, whens]) =>
+            md.paragraph(md.strong(name), ` \u00B7 ${whens.join('; ')}`)
+          )
+        ),
+      ];
+};
+
 /**
  * A chart Scene on Slack: its sentences, then the chart Slack draws, carrying
  * its table as the fallback, a line counting any values it fills in, a line
- * naming in full any labels it shortens to fit Slack, and with
- * `summary` or `annotations` `'below'` those as captions, then its link; or its
- * Markdown as Block Kit when Slack cannot draw it.
+ * naming in full any labels it shortens to fit Slack, the summary as a caption
+ * with `summary: 'below'`, its annotations and reference lines, which go above
+ * it instead with `annotations: 'above'`, then its link; or its Markdown as
+ * Block Kit when Slack cannot draw it.
  */
 export const chartSceneToSlack = (
   scene: Scene,
@@ -637,15 +662,17 @@ export const chartSceneToSlack = (
   const {
     summary,
     sentences: described,
-    events,
     table,
     link,
   } = sceneMarkdownParts(scene);
+  const stated = [
+    eventList(scene),
+    sceneReferenceLines(scene).map((line) => md.paragraph(line)),
+  ];
   // A sentence past a context element's limit stays above the chart, where Markdown splits it.
   const fits = (texts: readonly string[]) =>
     texts.every(({ length }) => length <= SLACK_LIMITS.contextElementChars);
-  const stated = slack.annotations === 'below' ? sceneEvents(scene) : [];
-  const caption = fits(stated) ? stated : [];
+  const below = slack.annotations !== 'above';
   const placement =
     slack.summary === 'below' && !fits([scene.summary])
       ? 'above'
@@ -662,7 +689,7 @@ export const chartSceneToSlack = (
       : [];
   return [
     ...markdownContentToEnvelopeBlocks(
-      caption.length > 0 ? sentences : [sentences, events],
+      below ? sentences : [sentences, stated],
       options
     ),
     slackWithFallback(
@@ -675,7 +702,6 @@ export const chartSceneToSlack = (
     ...context(placement === 'below' ? [scene.summary] : []),
     ...context(drawn.note ? [drawn.note] : []),
     ...context(drawn.shortened ? [drawn.shortened] : []),
-    ...context(caption),
-    ...markdownContentToEnvelopeBlocks(link, options),
+    ...markdownContentToEnvelopeBlocks(below ? [stated, link] : link, options),
   ];
 };
