@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
 import { repoRoot, workspacePackages } from './workspace_packages.js';
@@ -148,6 +148,54 @@ const releasableCommits = ({ commits, cwd, lastRelease }) => {
   );
 };
 
+const FRESH_DRY_RUN =
+  'Run a fresh dry run, then dispatch the release with the sha and version from its job summary.';
+
+/** Appends Markdown `lines` to the job summary, when the run has one. */
+const summarize = ({ GITHUB_STEP_SUMMARY: path } = {}, lines) => {
+  if (path) {
+    appendFileSync(path, `${lines.join('\n')}\n`);
+  }
+};
+
+/**
+ * The dry run a dispatch ships, from `release.yml`'s `sha` and `version` inputs, or `undefined` when it names none.
+ * A live release must name one. `release.yml` checks it first in a dry run of the same checkout: semantic-release adds
+ * an existing tag to a new channel, and runs the `addChannel` hooks, before it calculates the next version, so only a
+ * dry run can check the version before anything is written.
+ */
+const reviewedRelease = ({ env = {}, options }) => {
+  const sha = env.RELEASE_SHA?.trim();
+  const version = env.RELEASE_VERSION?.trim();
+  if (sha && version) {
+    return { sha, version };
+  }
+  if (sha || version || !options?.dryRun) {
+    throw new Error(
+      `A release needs the sha and version of the dry run it ships. ${FRESH_DRY_RUN}`
+    );
+  }
+  return undefined;
+};
+
+/** Stops before any analysis when the checkout is not the reviewed commit, so a branch that advanced releases nothing. */
+export const verifyConditions = (
+  _pluginConfig,
+  { cwd = repoRoot, env, options }
+) => {
+  const reviewed = reviewedRelease({ env, options });
+  if (reviewed === undefined) {
+    return;
+  }
+  const { sha } = reviewed;
+  const head = git(cwd, ['rev-parse', 'HEAD']).trim();
+  if (head !== sha) {
+    throw new Error(
+      `The dry run was of ${sha}, but this run checked out ${head}. ${FRESH_DRY_RUN}`
+    );
+  }
+};
+
 /** `@semantic-release/commit-analyzer`, over only the commits that change a published package. */
 export const analyzeCommits = async (pluginConfig, context) => {
   const { analyzeCommits: analyze } =
@@ -158,7 +206,21 @@ export const analyzeCommits = async (pluginConfig, context) => {
     commits.length,
     context.commits.length
   );
-  return analyze(pluginConfig, { ...context, commits });
+  const type = await analyze(pluginConfig, { ...context, commits });
+  if (!type) {
+    const reviewed = reviewedRelease(context);
+    if (reviewed !== undefined) {
+      throw new Error(
+        `The dry run proposed ${reviewed.version}, but this run finds nothing to release. ${FRESH_DRY_RUN}`
+      );
+    }
+    summarize(context.env, [
+      '### Nothing to release',
+      '',
+      `No commit on \`${context.branch?.name}\` since ${context.lastRelease?.gitTag || 'the first commit'} releases a published package, so this run tagged and published nothing.`,
+    ]);
+  }
+  return type;
 };
 
 /** `@semantic-release/release-notes-generator`, over the same commits as {@link analyzeCommits}. */
@@ -205,4 +267,70 @@ export const publishPackages = (tag, dryRun = false) => {
 export const prepare = (_pluginConfig, { nextRelease }) =>
   setVersion(nextRelease.version);
 
-export const publish = () => publishPackages('latest');
+/** The highest `vX.Y.Z` tag on any branch. */
+export const highestReleaseTag = (cwd = repoRoot) =>
+  git(cwd, ['tag', '--list', 'v[0-9]*', '--sort=-v:refname'])
+    .split('\n')
+    .find((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
+
+/** A maintenance branch, named for the minor it patches: `0.6`. */
+export const MAINTENANCE_BRANCH = /^(\d+)\.(\d+)$/;
+
+/**
+ * Stops a maintenance branch releasing anything but a patch to its minor. semantic-release does this itself once
+ * `main` has released past the branch, but before then the branch releases as a release branch, which accepts any.
+ * A live release must also calculate the version its dry run proposed; semantic-release runs this before it creates
+ * the tag. A dry run writes what a live release must match to the job summary.
+ */
+export const verifyRelease = (
+  _pluginConfig,
+  { branch, env = {}, nextRelease, options }
+) => {
+  const match = MAINTENANCE_BRANCH.exec(branch.name);
+  if (
+    match !== null &&
+    !nextRelease.version.startsWith(`${match[1]}.${match[2]}.`)
+  ) {
+    throw new Error(
+      `${nextRelease.version} is not a patch to ${branch.name}: a maintenance branch takes only fixes; land features on main.`
+    );
+  }
+  const reviewed = reviewedRelease({ env, options });
+  if (reviewed !== undefined) {
+    if (
+      nextRelease.version !== reviewed.version ||
+      nextRelease.gitHead !== reviewed.sha
+    ) {
+      throw new Error(
+        `The dry run proposed ${reviewed.version} at ${reviewed.sha}, but this run calculated ${nextRelease.version} at ${nextRelease.gitHead}. ${FRESH_DRY_RUN}`
+      );
+    }
+    return;
+  }
+  summarize(env, [
+    `### Proposed release: ${nextRelease.version}`,
+    '',
+    `- Branch: \`${branch.name}\``,
+    `- Commit: \`${nextRelease.gitHead}\``,
+    `- Version: \`${nextRelease.version}\``,
+    '',
+    'To publish exactly this, once a maintainer asks:',
+    '',
+    '```sh',
+    `gh workflow run release.yml --ref ${branch.name} -f dry_run=false -f sha=${nextRelease.gitHead} -f version=${nextRelease.version}`,
+    '```',
+  ]);
+};
+
+/**
+ * The dist-tag a release publishes under: `latest` only while it is the highest release, so `latest` never moves
+ * back. Otherwise its branch's channel, or `maintenance-<minor>` when a maintenance branch ran as the only release
+ * branch and a later release has landed since. semantic-release has pushed the release's tag by now.
+ */
+export const distTagOf = ({ channel, gitTag, version }, highestTag) =>
+  highestTag === gitTag
+    ? 'latest'
+    : (channel ?? `maintenance-${version.split('.').slice(0, 2).join('.')}`);
+
+export const publish = (_pluginConfig, { nextRelease }) =>
+  publishPackages(distTagOf(nextRelease, highestReleaseTag()));

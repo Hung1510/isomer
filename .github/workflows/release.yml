@@ -17,6 +17,15 @@ on:
         required: true
         type: boolean
         default: true
+      # A live release ships only the dry run a maintainer reviewed: copy both from that run's job summary.
+      sha:
+        description: Full commit SHA of the reviewed dry run (required unless dry_run or snapshot)
+        required: false
+        type: string
+      version:
+        description: Version the reviewed dry run proposed (required unless dry_run or snapshot)
+        required: false
+        type: string
       snapshot:
         description: Skip semantic-release and publish a snapshot of every published package from this commit under the next dist-tag
         required: false
@@ -31,6 +40,11 @@ jobs:
     name: Release
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.snapshot }}
     runs-on: ubuntu-latest
+    # One release at a time across main and maintenance branches: each run reads the highest tag to choose
+    # `latest`, so a run that started before another released must see that release.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -53,11 +67,28 @@ jobs:
       # pnpm 10 delegates `pnpm publish` to the ambient npm CLI. Trusted publishing needs npm >= 11.5.1; Node 22 ships 10.
       - run: npm install -g npm@^11.5.1
       # Nothing is committed back to main: git tags track the version and the notes live on the
-      # GitHub Release. See CHANGELOG.md.
+      # GitHub Release. See CHANGELOG.md. A maintenance branch no release has passed releases as
+      # the only release branch; see scripts/release_branches.js.
       - name: Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm semantic-release ${{ inputs.dry_run && '--dry-run' || '' }}
+          REF: ${{ github.ref_name }}
+          # Checked by the workspace plugin before semantic-release tags or publishes anything.
+          RELEASE_SHA: ${{ inputs.sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" != true ] && { [ -z "$RELEASE_SHA" ] || [ -z "$RELEASE_VERSION" ]; }; then
+            echo "::error::A release needs the sha and version of the dry run it ships. Run a fresh dry run, then dispatch the release with the sha and version from its job summary."
+            exit 1
+          fi
+          branch=$(node scripts/release_branches.js "$REF")
+          # A live run first checks the reviewed version in a dry run, which writes nothing: semantic-release adds an
+          # existing tag to a new channel before it calculates the version, so the live run alone would check too late.
+          pnpm semantic-release --dry-run ${branch:+--branches "$branch"}
+          if [ "$DRY_RUN" != true ]; then
+            pnpm semantic-release ${branch:+--branches "$branch"}
+          fi
 
   changes:
     name: Changes
