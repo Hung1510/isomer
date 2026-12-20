@@ -24,6 +24,7 @@ import { z, type ZodObject, type ZodType } from 'zod';
 import {
   appErrorHtml,
   appErrorResult,
+  appHtmlOptions,
   ISOMER_APP_HTML_META_KEY,
   ISOMER_APP_URI,
   isomerAppToolMeta,
@@ -367,11 +368,7 @@ export const createIsomerTools = <THostContext = unknown>(
         return withAppHtml(
           result,
           valid
-            ? appHtml.render(composition, {
-                css: 'inline',
-                heading,
-                enhancements: true,
-              }).html
+            ? appHtml.render(composition, appHtmlOptions(heading)).html
             : appErrorHtml(
                 `The view is not valid: ${formatValidationError(errors[0]!)}`
               )
