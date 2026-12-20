@@ -24,7 +24,10 @@ import {
   ISOMER_APP_HTML_META_KEY,
   ISOMER_APP_MIME_TYPE,
   ISOMER_APP_URI,
+  type IsomerAppHostRenderOptions,
+  type IsomerAppMarkdownRuntime,
   type IsomerAppRenderOptions,
+  type IsomerAppRuntime,
   isomerAppToolMeta,
   renderAppResult,
 } from './app';
@@ -138,6 +141,17 @@ describe('renderAppResult', () => {
   it('takes a value typed as IsomerAppRenderOptions and stays synchronous', () => {
     const forward = (options: IsomerAppRenderOptions): IsomerToolResult =>
       renderAppResult(runtime, withCommand, options);
+    const forwardTo = (
+      markdownRuntime: IsomerAppRuntime,
+      options: IsomerAppRenderOptions
+    ): IsomerToolResult =>
+      renderAppResult(markdownRuntime, withCommand, options);
+    const forwardHost = (
+      markdownRuntime: IsomerAppMarkdownRuntime,
+      options: IsomerAppHostRenderOptions
+    ) => renderAppResult(markdownRuntime, withCommand, options);
+    expect(forwardTo(runtime, {})).toEqual(forward({}));
+    expect(forwardHost(runtime, { renderHtml: () => '' })).toBeDefined();
     expect(forward({ heading: false }).content).toEqual([
       {
         type: 'text',
@@ -181,6 +195,92 @@ describe('renderAppResult', () => {
       },
     ]);
   });
+
+  const markdownUnused = {
+    render: () => {
+      throw new Error('the Markdown surface was rendered');
+    },
+  };
+
+  it('gives the model the chosen surface, with the heading, and never renders Markdown', () => {
+    const surfaces = { ...runtime.surfaces, markdown: markdownUnused };
+    const text = renderAppResult({ surfaces }, withCommand, {
+      surface: 'text',
+      heading: false,
+    });
+    expect(text.content).toEqual([
+      {
+        type: 'text',
+        text: runtime.surfaces.text.render(withCommand, { heading: false }),
+      },
+    ]);
+    expect(text._meta?.[ISOMER_APP_HTML_META_KEY]).toBe(
+      renderAppResult(runtime, withCommand, { heading: false })._meta?.[
+        ISOMER_APP_HTML_META_KEY
+      ]
+    );
+
+    const slack = renderAppResult({ surfaces }, withCommand, {
+      surface: 'slack',
+    });
+    expect(slack.content).toEqual([
+      {
+        type: 'text',
+        text: JSON.stringify(
+          runtime.surfaces.slack.render(withCommand, { heading: true }),
+          null,
+          2
+        ),
+      },
+    ]);
+    expect(slack._meta?.[ISOMER_APP_HTML_META_KEY]).toContain('Install');
+  });
+
+  it('needs only the chosen surface beside a host renderer', async () => {
+    const slackOnly = { surfaces: { slack: runtime.surfaces.slack } };
+    const result = await renderAppResult(slackOnly, withCommand, {
+      surface: 'slack',
+      renderHtml: () => Promise.resolve('<p>host</p>'),
+    });
+    expect(result).toEqual({
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            runtime.surfaces.slack.render(withCommand),
+            null,
+            2
+          ),
+        },
+      ],
+      _meta: { [ISOMER_APP_HTML_META_KEY]: '<p>host</p>' },
+    });
+    const markdownOnly = { surfaces: { markdown: runtime.surfaces.markdown } };
+    const slackOptions: IsomerAppHostRenderOptions<'slack'> = {
+      surface: 'slack',
+      renderHtml: () => '',
+    };
+    // @ts-expect-error Without Markdown, the surface must be named.
+    const unnamed: IsomerAppHostRenderOptions<'slack'> = {
+      renderHtml: () => '',
+    };
+    expect([slackOptions, unnamed]).toHaveLength(2);
+    const slackAndHtml = {
+      surfaces: { slack: runtime.surfaces.slack, html: runtime.surfaces.html },
+    };
+    expect(() =>
+      // @ts-expect-error Without Markdown, the options must name the surface.
+      renderAppResult<'slack'>(slackAndHtml, withCommand)
+    ).toThrow();
+    expect(() =>
+      // @ts-expect-error The runtime has no slack surface.
+      renderAppResult(markdownOnly, withCommand, {
+        surface: 'slack',
+        renderHtml: () => '',
+      })
+    ).toThrow();
+  });
+
   it('falls back to the runtime HTML when a sync host renderer throws', () => {
     const failure = new Error('busy');
     const errors: unknown[] = [];

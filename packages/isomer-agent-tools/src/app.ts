@@ -7,7 +7,7 @@
 
 import type { Composition, RenderTheme } from '@elastic/isomer-sdk';
 
-import { textResult } from './result';
+import { jsonResult, textResult } from './result';
 import type {
   IsomerResource,
   IsomerToolResult,
@@ -208,16 +208,23 @@ export const appErrorResult = (message: string): IsomerToolResult => ({
   _meta: { [ISOMER_APP_HTML_META_KEY]: appErrorHtml(message) },
 });
 
-/** The part of the runtime {@link renderAppResult} uses: Markdown and HTML surfaces. */
-export interface IsomerAppRuntime {
-  surfaces: Pick<IsomerToolsRuntime['surfaces'], 'markdown'> & {
+/** The runtime surfaces {@link renderAppResult} can give the model. */
+export type IsomerAppSurface = 'markdown' | 'text' | 'slack';
+
+/** The part of the runtime {@link renderAppResult} uses: the surface the model reads, Markdown unless `TSurface` says otherwise, and HTML. */
+export interface IsomerAppRuntime<
+  TSurface extends IsomerAppSurface = 'markdown',
+> {
+  surfaces: Pick<IsomerToolsRuntime['surfaces'], TSurface> & {
     html: NonNullable<IsomerToolsRuntime['surfaces']['html']>;
   };
 }
 
-/** The part of the runtime {@link renderAppResult} uses when the host renders the HTML: the Markdown surface. */
-export interface IsomerAppMarkdownRuntime {
-  surfaces: Pick<IsomerToolsRuntime['surfaces'], 'markdown'>;
+/** The part of the runtime {@link renderAppResult} uses when the host renders the HTML: the surface the model reads, Markdown unless `TSurface` says otherwise. */
+export interface IsomerAppMarkdownRuntime<
+  TSurface extends IsomerAppSurface = 'markdown',
+> {
+  surfaces: Pick<IsomerToolsRuntime['surfaces'], TSurface>;
 }
 
 /** The HTML render options the shell needs: CSS inline, since the sandboxed view loads no external stylesheet, and every enhancement, since the shell runs only `script[data-isomer-script]`. */
@@ -234,21 +241,27 @@ export type IsomerAppHtmlRenderer = (
   options: IsomerAppHtmlOptions
 ) => string | Promise<string>;
 
-/** Options for {@link renderAppResult}. */
-export interface IsomerAppRenderOptions {
+/** Options for {@link renderAppResult}. `surface` may be left out only when `TSurface` includes `markdown`, the surface it then defaults to. */
+export type IsomerAppRenderOptions<
+  TSurface extends IsomerAppSurface = 'markdown',
+> = {
   /** Overrides the composition's own `theme` in the HTML. */
   theme?: RenderTheme | undefined;
   /** Whether both renders draw the title and subtitle. Defaults to `true`. */
   heading?: boolean | undefined;
-}
+  /** The surface the model reads, as `isomer_render` returns it: `slack`'s Block Kit as JSON. Defaults to `markdown`; only this surface is rendered for the model. */
+  surface?: TSurface | undefined;
+} & ('markdown' extends TSurface ? unknown : { surface: NoInfer<TSurface> });
 
 /** Options for {@link renderAppResult} when the host renders the HTML. */
-export interface IsomerAppHostRenderOptions extends IsomerAppRenderOptions {
+export type IsomerAppHostRenderOptions<
+  TSurface extends IsomerAppSurface = 'markdown',
+> = IsomerAppRenderOptions<TSurface> & {
   /** Renders the HTML in place of the runtime's `html` surface. When it returns a promise, so does {@link renderAppResult}. When it throws or rejects and the runtime has an `html` surface, that surface renders the HTML instead. */
   renderHtml: IsomerAppHtmlRenderer;
   /** Called once with the error when `renderHtml` fails and the runtime's `html` surface renders the HTML instead. */
   onRenderHtmlError?: ((error: unknown) => void) | undefined;
-}
+};
 
 /** The options {@link renderAppResult} renders the shell's HTML with. */
 export const appHtmlOptions = (
@@ -261,65 +274,87 @@ export const appHtmlOptions = (
   enhancements: true,
 });
 
-/** {@link appResult} for `composition`: the runtime's Markdown render, and the runtime's HTML render or the host's `renderHtml`. The HTML inlines its CSS and runs every enhancement the packs declare. */
+// The surface the model reads, as `isomer_render` answers with it.
+const modelResult = (
+  surfaces: Partial<IsomerToolsRuntime['surfaces']>,
+  surface: IsomerAppSurface,
+  composition: Composition,
+  heading: boolean
+): IsomerToolResult =>
+  surface === 'slack'
+    ? jsonResult(surfaces.slack!.render(composition, { heading }))
+    : textResult(surfaces[surface]!.render(composition, { heading }));
+
+const withHtml = (
+  result: IsomerToolResult,
+  html: string
+): IsomerToolResult => ({
+  ...result,
+  _meta: { [ISOMER_APP_HTML_META_KEY]: html },
+});
+
+/** {@link appResult} for `composition`: the runtime's render of `surface` (Markdown by default) for the model, and the runtime's HTML render or the host's `renderHtml` for the shell. The HTML inlines its CSS and runs every enhancement the packs declare. */
 export function renderAppResult(
   runtime: IsomerAppRuntime,
   composition: Composition,
   options?: IsomerAppRenderOptions & { renderHtml?: undefined }
 ): IsomerToolResult;
-export function renderAppResult(
-  runtime: IsomerAppMarkdownRuntime,
+export function renderAppResult<TSurface extends IsomerAppSurface = 'markdown'>(
+  runtime: IsomerAppRuntime<NoInfer<TSurface>>,
   composition: Composition,
-  options: IsomerAppHostRenderOptions & {
+  options: IsomerAppRenderOptions<TSurface> & { renderHtml?: undefined }
+): IsomerToolResult;
+export function renderAppResult<TSurface extends IsomerAppSurface = 'markdown'>(
+  runtime: IsomerAppMarkdownRuntime<NoInfer<TSurface>>,
+  composition: Composition,
+  options: IsomerAppHostRenderOptions<TSurface> & {
     renderHtml: (
       composition: Composition,
       options: IsomerAppHtmlOptions
     ) => string;
   }
 ): IsomerToolResult;
-export function renderAppResult(
-  runtime: IsomerAppMarkdownRuntime,
+export function renderAppResult<TSurface extends IsomerAppSurface = 'markdown'>(
+  runtime: IsomerAppMarkdownRuntime<NoInfer<TSurface>>,
   composition: Composition,
-  options: IsomerAppHostRenderOptions & {
+  options: IsomerAppHostRenderOptions<TSurface> & {
     renderHtml: (
       composition: Composition,
       options: IsomerAppHtmlOptions
     ) => Promise<string>;
   }
 ): Promise<IsomerToolResult>;
-export function renderAppResult(
-  runtime: IsomerAppMarkdownRuntime,
+export function renderAppResult<TSurface extends IsomerAppSurface = 'markdown'>(
+  runtime: IsomerAppMarkdownRuntime<NoInfer<TSurface>>,
   composition: Composition,
-  options: IsomerAppHostRenderOptions
+  options: IsomerAppHostRenderOptions<TSurface>
 ): IsomerToolResult | Promise<IsomerToolResult>;
 export function renderAppResult(
-  runtime: {
-    surfaces: Partial<IsomerAppRuntime['surfaces']> &
-      IsomerAppMarkdownRuntime['surfaces'];
-  },
+  runtime: { surfaces: Partial<IsomerToolsRuntime['surfaces']> },
   composition: Composition,
   {
     theme,
     heading = true,
+    surface = 'markdown',
     renderHtml,
     onRenderHtmlError,
-  }: IsomerAppRenderOptions & {
+  }: IsomerAppRenderOptions<IsomerAppSurface> & {
     renderHtml?: IsomerAppHtmlRenderer | undefined;
     onRenderHtmlError?: ((error: unknown) => void) | undefined;
   } = {}
 ): IsomerToolResult | Promise<IsomerToolResult> {
-  const markdown = runtime.surfaces.markdown.render(composition, { heading });
+  const model = modelResult(runtime.surfaces, surface, composition, heading);
   const options = appHtmlOptions(heading, theme);
-  const { html: surface } = runtime.surfaces;
+  const { html: htmlSurface } = runtime.surfaces;
   if (renderHtml === undefined) {
-    return appResult(markdown, surface!.render(composition, options).html);
+    return withHtml(model, htmlSurface!.render(composition, options).html);
   }
   const fallBack = (error: unknown): string => {
-    if (surface === undefined) {
+    if (htmlSurface === undefined) {
       throw error;
     }
     onRenderHtmlError?.(error);
-    return surface.render(composition, options).html;
+    return htmlSurface.render(composition, options).html;
   };
   let html: string | Promise<string>;
   try {
@@ -328,9 +363,9 @@ export function renderAppResult(
     html = fallBack(error);
   }
   return typeof html === 'string'
-    ? appResult(markdown, html)
+    ? withHtml(model, html)
     : html.then(
-        (rendered) => appResult(markdown, rendered),
-        (error: unknown) => appResult(markdown, fallBack(error))
+        (rendered) => withHtml(model, rendered),
+        (error: unknown) => withHtml(model, fallBack(error))
       );
 }
