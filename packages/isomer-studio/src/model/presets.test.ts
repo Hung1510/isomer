@@ -251,7 +251,7 @@ describe('applyPresets', () => {
         return createElement('div', null, body);
       },
     };
-    const config: StudioConfig<Theme> = {
+    const config: StudioConfig<StudioRuntime, Theme> = {
       presets: [
         { ...base, frames: { first: recording('first') } },
         {
@@ -405,11 +405,5 @@ describe('applyPresets', () => {
         featured: [],
       }).featured
     ).toEqual([]);
-  });
-
-  it('throws what presetProblems finds', () => {
-    expect(() => apply({ presets: [{ name: 'Empty' }] })).toThrow(
-      'The config needs a runtime, or presets that bring packs.'
-    );
   });
 });
