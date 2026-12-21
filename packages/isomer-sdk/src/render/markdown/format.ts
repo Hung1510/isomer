@@ -9,6 +9,7 @@
 // parse it shares with the Slack fallback.
 
 import type { Definition, Nodes, Parents, Root } from 'mdast';
+import type { Options } from 'mdast-util-to-markdown';
 
 import {
   BLOCKED_HREF,
@@ -16,7 +17,27 @@ import {
   sanitizeParsedNavigationHref,
 } from '../../validate/url';
 
-import { fromMarkdown, gfm, gfmFromMarkdown } from './parsers';
+import {
+  fromMarkdown,
+  gfm,
+  gfmFromMarkdown,
+  gfmToMarkdown,
+  toMarkdown,
+} from './parsers';
+
+/** The GFM printer's options, shared with `serializeMarkdown`. */
+export const PRINT_OPTIONS: Options = {
+  bullet: '-',
+  // With `*`, emphasis around strong prints `***x***`, which the Slack
+  // fallback cannot split. `_` costs character references around emphasis
+  // inside a word.
+  emphasis: '_',
+  fence: '`',
+  listItemIndent: 'one',
+  rule: '-',
+  strong: '*',
+  extensions: [gfmToMarkdown({ tablePipeAlign: false })],
+};
 
 // Escapes label characters that could close a `[...]` early and smuggle in a
 // hostile destination of their own.
@@ -209,6 +230,77 @@ const sanitizePass = (source: string): [string, Root] => {
   return [emitChildren(0, source.length, root.children), root];
 };
 
+// A definition's label and `:`, captured, then its destination, which may
+// start on the next line of the same container.
+const DEFINITION_DESTINATION_RE =
+  /^(\[(?:[^\\\]]|\\[\s\S])*\]:)[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<(?:[^\\>\r\n]|\\[\s\S])*>|\S+)/;
+
+// GFM resolves a reference against any source printed beside it, so a
+// definition only images may use is inlined into its own images and blocked.
+// `null` when a definition's destination cannot be found to replace.
+const blockAssetOnlyDefinitions = (
+  source: string,
+  root: Root
+): string | null => {
+  const nodes: Nodes[] = [];
+  const pending: Nodes[] = [root];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    nodes.push(node);
+    if ('children' in node) {
+      pending.push(...[...node.children].reverse());
+    }
+  }
+  const assetOnly = (definition: Definition | undefined): string | null =>
+    definition && sanitizeParsedNavigationHref(definition.url) === null
+      ? sanitizeParsedAssetUrl(definition.url)
+      : null;
+  const first = new Map<string, Definition>();
+  for (const node of nodes) {
+    if (node.type === 'definition' && !first.has(node.identifier)) {
+      first.set(node.identifier, node);
+    }
+  }
+  const edits: [start: number, end: number, text: string][] = [];
+  for (const node of nodes) {
+    const range = offsets(node);
+    if (!range) {
+      continue;
+    }
+    if (node.type === 'imageReference') {
+      const definition = first.get(node.identifier);
+      const url = assetOnly(definition);
+      if (url !== null) {
+        const image = toMarkdown(
+          { type: 'image', url, title: definition!.title, alt: node.alt },
+          PRINT_OPTIONS
+        )
+          .replace(/\n$/, '')
+          // A line ending or `|` would end a heading or table cell.
+          .replace(/\r\n?|\n/g, '&#10;')
+          .replace(/\|/g, '&#124;');
+        edits.push([...range, image]);
+      }
+    } else if (node.type === 'definition' && assetOnly(node) !== null) {
+      // Only the destination changes, onto the label's line, where a `#`
+      // cannot open a heading; label and title stay as written.
+      const match = DEFINITION_DESTINATION_RE.exec(source.slice(...range));
+      if (!match) {
+        return null;
+      }
+      edits.push([
+        range[0] + match[1]!.length,
+        range[0] + match[0].length,
+        ` ${BLOCKED_HREF}`,
+      ]);
+    }
+  }
+  let blocked = source;
+  for (const [start, end, text] of edits.sort(([a], [b]) => b - a)) {
+    blocked = blocked.slice(0, start) + text + blocked.slice(end);
+  }
+  return blocked;
+};
+
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
 
 // A fence left open would swallow whatever is printed after this source.
@@ -242,6 +334,15 @@ export const sanitizeAuthoredSource = (
         return { markdown: inert(markdown), inert: true };
       }
       if (next === current) {
+        // Re-parsed by the next pass, until no asset-only definition is left.
+        const blocked = blockAssetOnlyDefinitions(current, root);
+        if (blocked !== current) {
+          if (blocked === null || exceedsParseBudget(blocked)) {
+            return { markdown: inert(markdown), inert: true };
+          }
+          current = blocked;
+          continue;
+        }
         const closed = closeOpenFence(current, root);
         return exceedsParseBudget(closed)
           ? { markdown: inert(markdown), inert: true }

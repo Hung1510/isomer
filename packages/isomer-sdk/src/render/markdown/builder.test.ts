@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-import type { Nodes, Root } from 'mdast';
+import type { Definition, Nodes, Root } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { gfm } from 'micromark-extension-gfm';
@@ -290,6 +290,187 @@ describe('md', () => {
       node.type === 'link' ? [node.url] : []
     );
     expect(urls).toEqual([]);
+  });
+
+  describe('asset-only reference definitions', () => {
+    const DATA = 'data:image/png;base64,AA';
+    const printed = (source: string): string =>
+      serializeMarkdown(md.authored(source));
+    // Each link and image as GFM resolves it: type, URL, and title.
+    const resolved = (markdown: string): unknown[][] => {
+      const root = parse(markdown);
+      const definitions = new Map<string, Definition>();
+      for (const node of descendants(root)) {
+        if (node.type === 'definition' && !definitions.has(node.identifier)) {
+          definitions.set(node.identifier, node);
+        }
+      }
+      return descendants(root).flatMap((node) => {
+        if (node.type === 'link' || node.type === 'image') {
+          return [[node.type, node.url, node.title ?? null]];
+        }
+        if (node.type === 'linkReference' || node.type === 'imageReference') {
+          const definition = definitions.get(node.identifier);
+          return [
+            [
+              node.type === 'linkReference' ? 'link' : 'image',
+              definition?.url,
+              definition?.title ?? null,
+            ],
+          ];
+        }
+        return [];
+      });
+    };
+    const shapeOf = (markdown: string): unknown =>
+      JSON.parse(
+        JSON.stringify(parse(markdown), (key, value: unknown) =>
+          key === 'position'
+            ? undefined
+            : Array.isArray(value)
+              ? value.filter(
+                  (node: { type?: string }) => node.type !== 'definition'
+                )
+              : value
+        )
+      );
+
+    it('renders its own images inline', () => {
+      expect(printed(`![i][x] and ![x]\n\n[x]: ${DATA} "t"`)).toBe(
+        `![i](${DATA} "t") and ![x](${DATA} "t")\n\n[x]: # "t"`
+      );
+    });
+
+    it('gives a link reference to it no link', () => {
+      expect(printed(`[a][x] ![i][x]\n\n[x]: ${DATA}`)).toBe(
+        `a ![i](${DATA})\n\n[x]: #`
+      );
+    });
+
+    it.each([
+      '[x]',
+      '[a][x]',
+      '![j][x]',
+      'www.a.co [x] https://a.co [x]',
+      'www.a.co/[x] y',
+      'https://a.co/?q=[x] z',
+      'a@b.co [x]',
+      '[a [x] b](/u)',
+      '![a [x] b](/u.png)',
+      '- [ ] [x]',
+    ])('never reaches %j in another source', (other) => {
+      const asset = md.authored(`![i][x]\n\n[x]: ${DATA}`);
+      for (const content of [
+        [asset, md.authored(other)],
+        [md.authored(other), asset],
+      ]) {
+        expect(
+          resolved(serializeMarkdown(content)).filter(([, url]) =>
+            String(url).startsWith('data:')
+          )
+        ).toEqual([['image', DATA, null]]);
+      }
+    });
+
+    it('leaves a source with only safe definitions as written', () => {
+      const source =
+        '[a][x] ![i][y] [b]\n\n[x]: https://x.co "t"\n[y]: /i.png\n[b]: mailto:a@x.co';
+      expect(printed(source)).toBe(source);
+    });
+
+    it('keeps lists it separates apart', () => {
+      const source = `- a\n\n[x]: ${DATA}\n\n- b`;
+      const output = printed(source);
+      expect(shapeOf(output)).toEqual(shapeOf(source));
+      expect(output).not.toContain(DATA);
+    });
+
+    it.each([
+      [
+        'an `&` in the URL',
+        `![i][x]\n\n[x]: ${DATA}&b=1`,
+        { url: `${DATA}&b=1` },
+      ],
+      [
+        'literal emphasis marks in alt text',
+        `![\\*x\\* \\_y\\_][x]\n\n[x]: ${DATA}`,
+        { alt: '*x* _y_' },
+      ],
+      [
+        'a multiline title in a heading',
+        `# ![i][x]\n\n[x]: ${DATA} "a\nb"`,
+        { title: 'a\nb' },
+      ],
+    ])('inlines an image with %s as written', (_name, source, expected) => {
+      const root = parse(printed(source));
+      expect(root.children[0]?.type).toBe(
+        source.startsWith('#') ? 'heading' : 'paragraph'
+      );
+      expect(
+        descendants(root).find((node) => node.type === 'image')
+      ).toMatchObject(expected);
+    });
+
+    it('keeps a multiline title in one table cell', () => {
+      const root = parse(
+        printed(`| h |\n| - |\n| ![i][x] |\n\n[x]: ${DATA} "a\nb|c"`)
+      );
+      const table = root.children[0];
+      expect(
+        table?.type === 'table' &&
+          table.children.map((row) => row.children.length)
+      ).toEqual([1, 1]);
+      expect(
+        descendants(root).find((node) => node.type === 'image')
+      ).toMatchObject({ title: 'a\nb|c' });
+    });
+
+    it.each(['"q"', "'q'", '(q)'])(
+      'keeps the title, so a following %s line stays text',
+      (line) => {
+        const output = printed(`[x]: ${DATA} "t"\n${line}`);
+        expect(output).toBe(`[x]: # "t"\n${line}`);
+        expect(textOf(parse(output))).toBe(line);
+      }
+    );
+
+    it.each([
+      [`[x]: ${DATA} "&#10;&#10;# heading"`, '[x]: # "&#10;&#10;# heading"'],
+      [`[x]:\n  ${DATA} "t"`, '[x]: # "t"'],
+      [`> [x]:\n> <${DATA}>\n> "t"`, '> [x]: #\n> "t"'],
+      [`[x\\]]: ${DATA}`, '[x\\]]: #'],
+    ])('replaces only the destination of %j', (source, expected) => {
+      const output = printed(source);
+      expect(output).toBe(expected);
+      expect(shapeOf(output)).toEqual(shapeOf(source));
+    });
+
+    it.each([
+      ['CRLF', '\r\n'],
+      ['a lone CR', '\r'],
+    ])('replaces a destination on the next line after %s', (_name, eol) => {
+      const source = `![i][x]${eol}${eol}[x]:${eol}  ${DATA} "t"`;
+      expect(printed(source)).toBe(`![i](${DATA} "t")${eol}${eol}[x]: # "t"`);
+    });
+
+    it('keeps literal character references and pipes in alt text and titles', () => {
+      const output = printed(
+        `| h |\n| - |\n| ![a &amp;copy; b\\|c][i] |\n\n[i]: ${DATA} "&amp;copy; p|q"`
+      );
+      const table = parse(output).children[0];
+      expect(
+        table?.type === 'table' &&
+          table.children.map((row) => row.children.length)
+      ).toEqual([1, 1]);
+      const image = descendants(parse(output)).find(
+        (node) => node.type === 'image'
+      );
+      expect(image).toMatchObject({
+        alt: 'a &copy; b|c',
+        title: '&copy; p|q',
+        url: DATA,
+      });
+    });
   });
 
   it('closes an authored fence left open, and only that one', () => {

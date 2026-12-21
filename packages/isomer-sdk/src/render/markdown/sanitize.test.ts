@@ -5,9 +5,15 @@
  * 2.0.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { sanitizeMarkdownSource } from './format';
+import { exceedsParseBudget, sanitizeMarkdownSource } from './format';
+import { fromMarkdown } from './parsers';
+
+vi.mock('./parsers', async (actual) => {
+  const parsers = await actual<typeof import('./parsers')>();
+  return { ...parsers, fromMarkdown: vi.fn(parsers.fromMarkdown) };
+});
 
 const UNSAFE = String.raw`(?:javascript:|vbscript:|data:text|//evil)`;
 
@@ -153,12 +159,13 @@ describe('sanitizeMarkdownSource', () => {
 
   describe('reference destination policies', () => {
     it.each(['![chart][asset]', '![asset][]', '![asset]'])(
-      'preserves a multiline data-image reference in %s',
+      'inlines a multiline data-image reference in %s',
       (usage) => {
         const source = `${usage}\n\n[asset]:\n  data:image/png;base64,aGVsbG8= "Chart"`;
-        expect(sanitizeMarkdownSource(source)).toBe(source);
-        expect(sanitizeMarkdownSource(sanitizeMarkdownSource(source))).toBe(
-          source
+        const alt = usage === '![chart][asset]' ? 'chart' : 'asset';
+        const inlined = `![${alt}](data:image/png;base64,aGVsbG8= "Chart")`;
+        expect(sanitizeMarkdownSource(source)).toBe(
+          `${inlined}\n\n[asset]: # "Chart"`
         );
       }
     );
@@ -169,7 +176,7 @@ describe('sanitizeMarkdownSource', () => {
         sanitizeMarkdownSource(
           `[open][asset] ![chart][asset]\n\n[asset]: ${data}`
         )
-      ).toBe(`open ![chart][asset]\n\n[asset]: ${data}`);
+      ).toBe(`open ![chart](${data})\n\n[asset]: #`);
       expect(
         sanitizeMarkdownSource(
           '[email][asset] ![chart][asset]\n\n[asset]: mailto:a@example.com'
@@ -184,9 +191,13 @@ describe('sanitizeMarkdownSource', () => {
     });
 
     it('resolves case-insensitive references to the first definition', () => {
-      const source =
-        '![chart][ASSET]\n\n[asset]: data:image/png;base64,aGVsbG8=\n[Asset]: mailto:a@example.com';
-      expect(sanitizeMarkdownSource(source)).toBe(source);
+      expect(
+        sanitizeMarkdownSource(
+          '![chart][ASSET]\n\n[asset]: data:image/png;base64,aGVsbG8=\n[Asset]: mailto:a@example.com'
+        )
+      ).toBe(
+        '![chart](data:image/png;base64,aGVsbG8=)\n\n[asset]: #\n[Asset]: mailto:a@example.com'
+      );
     });
 
     it('degrades a blocked reference image to escaped alt text', () => {
@@ -315,5 +326,15 @@ describe('sanitizeMarkdownSource', () => {
       sanitizeMarkdownSource(input);
     }
     expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it('never parses source that inlining grew past the parse budget', () => {
+    const source = `${'![i][x] '.repeat(80)}\n\n[x]: data:image/png;base64,${'A'.repeat(300)}`;
+    expect(exceedsParseBudget(source)).toBe(false);
+    vi.mocked(fromMarkdown).mockClear();
+    expect(sanitizeMarkdownSource(source)).not.toContain('](data:');
+    for (const [parsed] of vi.mocked(fromMarkdown).mock.calls) {
+      expect(exceedsParseBudget(String(parsed))).toBe(false);
+    }
   });
 });
