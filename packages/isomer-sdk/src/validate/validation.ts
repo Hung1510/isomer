@@ -36,7 +36,7 @@ import {
   type InputBudget,
   isInputRefusal,
 } from './input_budget';
-import { createNodeIssueFormatter, type IssueRoot } from './node_issues';
+import { createNodeIssueFormatter } from './node_issues';
 
 /**
  * A non-fatal validation finding, scoped to the surface it concerns.
@@ -76,7 +76,7 @@ export interface ValidationResult {
 
 const checkedComposition = Symbol.for('elastic.isomer.checked_composition');
 
-/** The copy {@link createCompositionValidator} checked, which a validating render draws in place of the caller's value. The brand is type-only. */
+/** The copy {@link createCompositionValidator} checked, which a validating render draws in place of the caller's value. It holds the input as written, so a renderer supplies each default with `??`. The brand is type-only. */
 export type CheckedComposition<TNode extends PrimitiveNode = PrimitiveNode> =
   Composition<TNode> & { readonly [checkedComposition]: true };
 
@@ -144,12 +144,10 @@ export interface CompositionValidatorOptions {
   surfaces?: readonly AnySurfaceDefinition[];
 }
 
-/** The body's nodes, as {@link IssueRoot}s for a node issue formatter. */
-const bodyRoots = (value: unknown): IssueRoot[] => {
+/** The body's nodes, where a node issue formatter starts its walk. */
+const bodyRoots = (value: unknown): readonly unknown[] => {
   const { body } = (value ?? {}) as { body?: unknown };
-  return Array.isArray(body)
-    ? body.map((node, index) => [node, `body[${index}]`] as const)
-    : [];
+  return Array.isArray(body) ? body : [];
 };
 
 /**
@@ -209,7 +207,7 @@ export const createCompositionValidator = <
     }
     return {
       valid: false,
-      errors: formatIssues(bodyRoots(plain), result.error.issues),
+      errors: formatIssues(plain, bodyRoots(plain), result.error.issues),
       warnings: [],
       composition: undefined,
     };
@@ -258,7 +256,11 @@ export const createCompositionParser = (
     }
     return {
       valid: false,
-      errors: formatIssues(bodyRoots(checked.value), result.error.issues),
+      errors: formatIssues(
+        checked.value,
+        bodyRoots(checked.value),
+        result.error.issues
+      ),
     };
   };
 };
@@ -336,19 +338,20 @@ const collectUnknownSurfaceWarnings = (
       return;
     }
     const { surfaces: allowlist } = node as { surfaces?: unknown };
-    if (Array.isArray(allowlist)) {
-      allowlist.forEach((name, index) => {
-        if (typeof name === 'string' && !known.has(name)) {
-          const message = `unknown surface ${quoteText(name)} on ${path}; this runtime renders: ${listed}`;
-          for (const surface of known) {
-            warnings.push({
-              surface,
-              path: `${path}.surfaces[${index}]`,
-              message,
-            });
-          }
-        }
-      });
+    const unknown = new Set(
+      Array.isArray(allowlist)
+        ? allowlist.filter(
+            (name): name is string =>
+              typeof name === 'string' && !known.has(name)
+          )
+        : []
+    );
+    if (unknown.size > 0) {
+      const names = [...unknown].map((name) => quoteText(name)).join(', ');
+      const message = `unknown ${unknown.size === 1 ? 'surface' : 'surfaces'} ${names} on ${path}; this runtime renders: ${listed}`;
+      for (const surface of known) {
+        warnings.push({ surface, path: `${path}.surfaces`, message });
+      }
     }
     walk(node).forEach(({ node: child, path: field }) => {
       visit(child, childNodePath(path, field));
