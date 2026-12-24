@@ -16,7 +16,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript';
@@ -61,8 +61,8 @@ export const extractSnippets = (markdown) => {
   return snippets;
 };
 
-/** The READMEs checked: the repository's and each workspace package's. */
-const readmes = () =>
+/** The READMEs checked by default: the repository's and each workspace package's. */
+const defaultReadmes = () =>
   [
     { dir: repoRoot, file: join(repoRoot, 'README.md') },
     ...workspacePackages().map(({ dir }) => ({
@@ -102,14 +102,16 @@ const compilerOptions = () => {
  * Writes each snippet beside its README's package, so its imports resolve
  * from that package's dependencies, and typechecks them together.
  *
+ * @param {Array<{ dir: string; file: string }>} [readmes] each README and the
+ *   folder whose dependencies its snippets import from (default: all of them)
  * @returns {string[]} one line per error, as `README:line: message`
  */
-export const checkReadmeSnippets = () => {
+export const checkReadmeSnippets = (readmes = defaultReadmes()) => {
   /** @type {Map<string, { readme: string; line: number }>} */
   const origin = new Map();
   /** @type {string[]} */
   const scratch = [];
-  for (const { dir, file } of readmes()) {
+  for (const { dir, file } of readmes) {
     const out = join(dir, 'node_modules', '.cache', 'readme-snippets');
     rmSync(out, { recursive: true, force: true });
     mkdirSync(out, { recursive: true });
@@ -142,7 +144,12 @@ export const checkReadmeSnippets = () => {
 };
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const errors = checkReadmeSnippets();
+  // README paths on the command line are checked alone, each beside itself.
+  const named = process.argv.slice(2).map((file) => ({
+    dir: dirname(resolve(file)),
+    file: resolve(file),
+  }));
+  const errors = checkReadmeSnippets(named.length > 0 ? named : undefined);
   if (errors.length > 0) {
     console.error(errors.join('\n'));
     console.error(
