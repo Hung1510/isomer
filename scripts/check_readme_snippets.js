@@ -111,9 +111,15 @@ export const checkReadmeSnippets = (readmes = defaultReadmes()) => {
   const origin = new Map();
   /** @type {string[]} */
   const scratch = [];
-  for (const { dir, file } of readmes) {
-    const out = join(dir, 'node_modules', '.cache', 'readme-snippets');
-    rmSync(out, { recursive: true, force: true });
+  // Each README gets a folder of its own, even beside another in one directory.
+  const cleared = new Set();
+  for (const [index, { dir, file }] of readmes.entries()) {
+    const root = join(dir, 'node_modules', '.cache', 'readme-snippets');
+    if (!cleared.has(root)) {
+      rmSync(root, { recursive: true, force: true });
+      cleared.add(root);
+    }
+    const out = join(root, `readme${index + 1}`);
     mkdirSync(out, { recursive: true });
     scratch.push(out);
     extractSnippets(readFileSync(file, 'utf8')).forEach((snippet, n) => {

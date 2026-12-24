@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -80,9 +80,9 @@ afterEach(() => {
 });
 
 const readmeIn = (markdown) => {
-  const dir = mkdtempSync(
-    join(repoRoot, 'node_modules', '.cache', 'readme-test-')
-  );
+  const cache = join(repoRoot, 'node_modules', '.cache');
+  mkdirSync(cache, { recursive: true }); // absent on a fresh install
+  const dir = mkdtempSync(join(cache, 'readme-test-'));
   made.push(dir);
   const file = join(dir, 'README.md');
   writeFileSync(file, markdown);
@@ -123,6 +123,16 @@ describe('checkReadmeSnippets', { timeout: 60_000 }, () => {
     const errors = checkReadmeSnippets([readme]);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatch(/README\.md:6: TS2322: /);
+  });
+
+  it('checks two READMEs in one folder each on its own', () => {
+    const bad = readmeIn('```ts\nconst n: number = "one";\n```\n');
+    const good = { dir: bad.dir, file: join(bad.dir, 'README.fr.md') };
+    writeFileSync(good.file, '```ts\nconst n: number = 1;\n```\n');
+    const errors = checkReadmeSnippets([bad, good]);
+    expect(errors.checked).toBe(2);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/README\.md:2: TS2322: /);
   });
 
   it('exits 1 from the command line on a README that fails, and 0 on one that passes', () => {
